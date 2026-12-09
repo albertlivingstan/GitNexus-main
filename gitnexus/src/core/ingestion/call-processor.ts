@@ -1,0 +1,961 @@
+/**
+ * Route / fetch edge emission + exported-type-map helpers.
+ *
+ * The legacy call-resolution DAG that previously lived here (per-file type
+ * inference → receiver inference → dispatch selection → MRO walk over the
+ * legacy heritage map) was deleted in RING4-1 (#942): all languages now resolve
+ * calls through the scope-resolution registry pipeline. What remains are the
+ * language-agnostic edge emitters that are NOT part of call resolution:
+ *
+ *   - `processRoutesFromExtracted` — CALLS edges from framework routes
+ *     (e.g. Laravel) to their controller methods.
+ *   - `processNextjsFetchRoutes` / `extractConsumerAccessedKeys` — FETCHES edges
+ *     from `fetch()` calls to Next.js Route nodes.
+ *   - `buildExportedTypeMapFromGraph` — exported symbol → return/declared type
+ *     map, consumed by the cross-file enrichment pass.
+ */
+
+import { KnowledgeGraph } from '../graph/types.js';
+import type { SemanticModel, SymbolTableReader } from './model/index.js';
+import { compareCodeUnits, generateId } from '../../lib/utils.js';
+import type { ParsedImport, Range, SymbolDefinition } from 'gitnexus-shared';
+import { yieldToEventLoop } from './utils/event-loop.js';
+import type { ExtractedRoute, ExtractedFetchCall } from './workers/parse-worker.js';
+import type { ExtractedDecoratorRoute } from './workers/parse-worker.js';
+import type { LanguageProvider, RouteHookConfig } from './language-provider.js';
+import { normalizeFetchURL, routeMatches } from './route-extractors/nextjs.js';
+import {
+  isTestRouteFile,
+  normalizeExtractedRoutePath,
+  normalizeRouteMethod,
+  routeNodeKey,
+} from './route-extractors/route-path.js';
+import { extractReturnTypeName } from './type-extractors/shared.js';
+import { DATA_ROUTE_TABLE_SOURCE } from './route-extractors/data-route-table.js';
+import { reconcileDispatchGuardRoutes } from './route-extractors/dispatch-guard.js';
+import { toZeroBasedLine } from './utils/line-base.js';
+import { EnclosingCallableIndex } from './enclosing-callable.js';
+
+const MAX_EXPORTS_PER_FILE = 500;
+const MAX_TYPE_NAME_LENGTH = 256;
+
+/** Per-file resolved type bindings for exported symbols.
+ *  Consumed by the cross-file re-resolution / enrichment pass. */
+export type ExportedTypeMap = Map<string, Map<string, string>>;
+
+interface RouteResolutionFile {
+  readonly filePath: string;
+  readonly parsedImports: readonly ParsedImport[];
+  readonly localDefs: readonly SymbolDefinition[];
+}
+
+interface RouteHandlerResolutionContext {
+  readonly files: readonly RouteResolutionFile[];
+  readonly resolveImportTarget: (parsedImport: ParsedImport, fromFile: string) => string | null;
+  /** Every file an import resolves to (an import may name a whole directory of files). */
+  readonly resolveImportTargets?: (
+    parsedImport: ParsedImport,
+    fromFile: string,
+  ) => readonly string[];
+  /** The route file's `LanguageProvider.resolveRouteHandler`, when it defines one. */
+  readonly providerRouteHandler?: (filePath: string) => LanguageProvider['resolveRouteHandler'];
+  /** User route configuration forwarded to provider handler hooks. */
+  readonly routeHookConfig?: RouteHookConfig;
+  readonly isExportedSymbol: (nodeId: string) => boolean;
+  /**
+   * 0-based graph-node startLine, to tell same-name handlers of one file
+   * apart: tRPC procedures, and a decorator route that names its `handlerRange`.
+   */
+  readonly nodeStartLine?: (nodeId: string) => number | undefined;
+  /** 0-based graph-node startColumn, for two same-name handlers on one line. */
+  readonly nodeStartColumn?: (nodeId: string) => number | undefined;
+}
+
+/** A shared graph id cannot distinguish separate ownerless method declarations. */
+function ownerlessMethod(def: SymbolDefinition): boolean {
+  return def.type === 'Method' && !def.ownerId;
+}
+
+/** Map each starting position of a same-name bucket to its one proven declaration.
+ * Null permanently marks a collision, including distinct graph ids at the same position. */
+function indexHandlerPositions(
+  defs: readonly SymbolDefinition[],
+  startLine: (id: string) => number | undefined,
+  startColumn: (id: string) => number | undefined,
+): Map<string, SymbolDefinition | null> {
+  const positions = new Map<string, SymbolDefinition | null>();
+  for (const def of defs) {
+    const line = startLine(def.nodeId);
+    const column = startColumn(def.nodeId);
+    if (line === undefined || column === undefined) continue;
+    const key = `${line}:${column}`;
+    const previous = positions.get(key);
+    if (previous === undefined) {
+      positions.set(key, def);
+    } else if (
+      previous &&
+      (previous.nodeId !== def.nodeId || ownerlessMethod(previous) || ownerlessMethod(def))
+    ) {
+      positions.set(key, null);
+    }
+  }
+  return positions;
+}
+
+/** Same Function/Method gate as data-route resolution (`routeCallables`). */
+function routeCallableDefs(defs: readonly SymbolDefinition[]): readonly SymbolDefinition[] {
+  return defs.filter((def) => def.type === 'Function' || def.type === 'Method');
+}
+
+/**
+ * Pick a same-file route handler from `lookupExactAll` hits.
+ *
+ * Graph nodes store 0-based `startLine`; `ExtractedRoute.lineNumber` is 1-based
+ * (`i + 1` in the tRPC scanner). File-index lookup is not callable-only, so
+ * drop Property/Variable/Const (and other non-callables) first. When several
+ * callables share a name, prefer the unique def whose node startLine equals
+ * `toZeroBasedLine(route.lineNumber)`. If that exact match is missing (common
+ * when the arrow starts on the line after `.mutation(`), take the unique def
+ * whose startLine is the nearest `>=` target. Zero or 2+ winners (or no line
+ * reader) → `undefined` (fail-open).
+ */
+function pickSameFileHandler(
+  defs: readonly SymbolDefinition[],
+  route: { lineNumber: number },
+  getStartLine?: (nodeId: string) => number | undefined,
+): SymbolDefinition | undefined {
+  defs = routeCallableDefs(defs);
+  if (defs.length === 1) return defs[0];
+  if (defs.length > 1 && getStartLine !== undefined) {
+    const targetLine = toZeroBasedLine(route.lineNumber);
+    const withLines = defs
+      .map((def) => ({ def, startLine: Number(getStartLine(def.nodeId)) }))
+      .filter((entry) => Number.isFinite(entry.startLine));
+    const exact = withLines.filter((entry) => entry.startLine === targetLine);
+    if (exact.length === 1) return exact[0].def;
+    const atOrAfter = withLines.filter((entry) => entry.startLine >= targetLine);
+    if (atOrAfter.length === 0) return undefined;
+    const nearestLine = Math.min(...atOrAfter.map((entry) => entry.startLine));
+    const nearest = atOrAfter.filter((entry) => entry.startLine === nearestLine);
+    return nearest.length === 1 ? nearest[0].def : undefined;
+  }
+  return undefined;
+}
+
+/** Per same-file, same-name definition list (append-only in the symbol table),
+ * the first definition of each node id, extended as the list grows, so N
+ * same-named exports of one file cost one pass instead of N. */
+const firstDefById = new WeakMap<
+  readonly SymbolDefinition[],
+  { indexed: number; readonly byId: Map<string, SymbolDefinition> }
+>();
+
+function definitionWithId(
+  defs: readonly SymbolDefinition[],
+  nodeId: string,
+): SymbolDefinition | undefined {
+  if (defs.length === 0) return undefined;
+  let index = firstDefById.get(defs);
+  if (index === undefined) firstDefById.set(defs, (index = { indexed: 0, byId: new Map() }));
+  for (; index.indexed < defs.length; index.indexed++) {
+    const def = defs[index.indexed]!;
+    if (!index.byId.has(def.nodeId)) index.byId.set(def.nodeId, def);
+  }
+  return index.byId.get(nodeId);
+}
+
+/** Record one exported graph node into the incremental ExportedTypeMap. */
+export const accumulateExportedTypesFromParsedNode = (
+  result: ExportedTypeMap,
+  node: { id: string; properties?: Record<string, unknown> },
+  symbolTable: SymbolTableReader,
+): void => {
+  if (!node.properties?.isExported) return;
+  if (!node.properties?.filePath || !node.properties?.name) return;
+  const filePath = node.properties.filePath as string;
+  const name = node.properties.name as string;
+  if (!name || name.length > MAX_TYPE_NAME_LENGTH) return;
+  const defs = symbolTable.lookupExactAll(filePath, name);
+  const def = definitionWithId(defs, node.id) ?? defs[0];
+  if (!def) return;
+  const typeName = def.returnType ?? def.declaredType;
+  if (!typeName || typeName.length > MAX_TYPE_NAME_LENGTH) return;
+  const simpleType = extractReturnTypeName(typeName) ?? typeName;
+  if (!simpleType) return;
+  let fileExports = result.get(filePath);
+  if (!fileExports) {
+    fileExports = new Map();
+    result.set(filePath, fileExports);
+  }
+  if (fileExports.size < MAX_EXPORTS_PER_FILE) {
+    fileExports.set(name, simpleType);
+  }
+};
+
+/** Build ExportedTypeMap from graph nodes — used for the worker path where the
+ *  sequential TypeEnv is not available in the main thread. Collects
+ *  returnType/declaredType from exported symbols with known types. */
+export function buildExportedTypeMapFromGraph(
+  graph: KnowledgeGraph,
+  symbolTable: SymbolTableReader,
+): ExportedTypeMap {
+  const result: ExportedTypeMap = new Map();
+  graph.forEachNode((node) => {
+    accumulateExportedTypesFromParsedNode(result, node, symbolTable);
+  });
+  return result;
+}
+
+/**
+ * Confidence for route → controller-method CALLS edges. Framework-route
+ * controller references (e.g. `OrderController::class` in `routes/web.php`)
+ * resolve by global class name, so this matches the legacy `global`-tier
+ * confidence the tiered resolver previously assigned these edges.
+ */
+const ROUTE_EDGE_CONFIDENCE = 0.5;
+
+/**
+ * Resolve a route's controller class from its normalized dot-joined
+ * fully-qualified name (threaded by the Laravel extractor from a `use`/`::class`
+ * reference). Two strategies, in order:
+ *
+ *   1. Direct qualified lookup — works when the type registry keys the class by
+ *      its FQN (block-form namespaces, non-PHP frameworks, seeded test models).
+ *   2. PSR-4 file-path disambiguation — PHP's common statement-form namespace
+ *      (`namespace App\Http\Controllers;`) leaves the structure-phase
+ *      `qualifiedName` as the *short* class name, so the registry has no FQN
+ *      key. Instead, take the FQN's last segment as the class name, fetch the
+ *      same-short-name candidates, and pick the one whose file path's tail
+ *      matches the FQN's namespace tail (e.g. `App.Admin.OrderController` ↔
+ *      `app/Admin/OrderController.php`). Requires ≥2 trailing segments (class +
+ *      ≥1 namespace segment) and a unique winner — conservative, so a
+ *      non-PSR-4 layout falls through to short-name resolution rather than
+ *      guessing.
+ *
+ * Returns the resolved class, or `undefined` when the FQN cannot be uniquely
+ * resolved (the caller then falls back to bare short-name resolution).
+ */
+function resolveControllerByQualifiedName(
+  model: SemanticModel,
+  fqn: string,
+): SymbolDefinition | undefined {
+  const direct = model.types.lookupClassByQualifiedName(fqn);
+  if (direct.length === 1) return direct[0];
+
+  const fqnSegments = fqn.split('.');
+  const shortName = fqnSegments[fqnSegments.length - 1];
+  if (!shortName) return undefined;
+
+  const candidates = model.types.lookupClassByName(shortName);
+  if (candidates.length === 1) return candidates[0];
+  if (candidates.length === 0) return undefined;
+
+  let best: SymbolDefinition | undefined;
+  let bestScore = 0;
+  let tie = false;
+  for (const candidate of candidates) {
+    // Compare the FQN's namespace tail against the file path's directory tail
+    // (PSR-4: `App\Admin\OrderController` ↔ `app/Admin/OrderController.php`).
+    // Split on `/` (a path separator normalizeQualifiedName does not touch).
+    const fileBase = candidate.filePath.replace(/\.[^./]+$/, '');
+    const fileSegments = fileBase.split('/').filter((s) => s.length > 0);
+    let score = 0;
+    while (
+      score < fqnSegments.length &&
+      score < fileSegments.length &&
+      fqnSegments[fqnSegments.length - 1 - score].toLowerCase() ===
+        fileSegments[fileSegments.length - 1 - score].toLowerCase()
+    ) {
+      score++;
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      best = candidate;
+      tie = false;
+    } else if (score === bestScore) {
+      tie = true;
+    }
+  }
+  // Need the class name + at least one namespace segment to disambiguate, and a
+  // single unambiguous winner.
+  return bestScore >= 2 && !tie ? best : undefined;
+}
+
+/**
+ * Create CALLS edges from extracted framework routes (e.g. Laravel) to their
+ * controller methods. Runs for all languages — independent of call resolution.
+ *
+ * Resolution is registry-based (RING4-2 #943 retired the tiered resolver):
+ *   - Controller: **qualified-first** (see {@link resolveControllerByQualifiedName}).
+ *     When the routes file disambiguated the controller, the Laravel extractor
+ *     threads `route.controllerQualifiedName` (a `use` import — incl. aliased
+ *     `use … as X;` — or an inline qualified `::class`, normalized to the dot-
+ *     joined key shape). The emitter resolves it by direct qualified lookup, or
+ *     by PSR-4 file-path disambiguation when PHP's statement-form namespace left
+ *     the registry keyed only by the short name — either way picking the
+ *     specific class even when the short name is globally duplicated (the common
+ *     admin/public `OrderController` split) or aliased. It falls back to the
+ *     global short-name lookup (`lookupClassByName`), which still skips on
+ *     ambiguity (`length !== 1`) — so a bare, genuinely ambiguous short name
+ *     with no `use`/FQN correctly produces no (wrong) edge.
+ *   - Method: resolved within the controller's own file via the symbol table
+ *     (the legacy emitter only accepted same-file method resolutions).
+ *
+ * Edge confidence is a flat {@link ROUTE_EDGE_CONFIDENCE}. Route CALLS edges
+ * are gated downstream by the process-trace (`MIN_TRACE_CONFIDENCE`) and
+ * large-graph community (`MIN_CONFIDENCE_LARGE`) thresholds (both 0.5); a
+ * resolved edge lands at exactly 0.5 and passes (`>= 0.5`). The guessed-method
+ * fallback edge (`× 0.8` = 0.4) sits below the gate and is excluded from those
+ * passes — acceptable for an edge whose target method could not be resolved.
+ */
+export const processRoutesFromExtracted = async (
+  graph: KnowledgeGraph,
+  extractedRoutes: ExtractedRoute[],
+  model: SemanticModel,
+  onProgress?: (current: number, total: number) => void,
+) => {
+  for (let i = 0; i < extractedRoutes.length; i++) {
+    const route = extractedRoutes[i];
+    if (i % 50 === 0) {
+      onProgress?.(i, extractedRoutes.length);
+      await yieldToEventLoop();
+    }
+
+    if (!route.methodName) continue;
+
+    // tRPC routes carry NO controller: a router is an object binding, not a
+    // class, so the extractor leaves controllerName unset and names the
+    // handler from the callback identifier when present, otherwise from its
+    // object-literal key. Bind the same-file symbol directly.
+    // No unique match → skip, fail-open. Laravel routes always set
+    // controllerName and Django routes leave methodName null, so this
+    // branch is tRPC-only by construction — the laravel guessed-method
+    // fallback below never sees a controller-less route.
+    if (!route.controllerName) {
+      const handler = pickSameFileHandler(
+        model.symbols.lookupExactAll(route.filePath, route.methodName),
+        route,
+        (id) => graph.getNode(id)?.properties.startLine as number | undefined,
+      );
+      if (!handler) continue;
+      const sourceId = generateId('File', route.filePath);
+      const relId = generateId('CALLS', sourceId + ':route->' + handler.nodeId);
+      graph.addRelationship({
+        id: relId,
+        sourceId,
+        targetId: handler.nodeId,
+        type: 'CALLS',
+        confidence: ROUTE_EDGE_CONFIDENCE,
+        reason: 'trpc-route',
+      });
+      continue;
+    }
+
+    // Resolve the controller class. Qualified-first: when the routes file
+    // disambiguated the controller (a `use` import or inline `::class` FQN, both
+    // normalized to the registry's dot-joined key shape by the extractor), look
+    // it up by qualified name — this resolves aliased imports and same-short-name
+    // controllers in different namespaces. Fall back to the global short-name
+    // lookup, which still refuses ambiguous matches (`length !== 1 → skip`),
+    // mirroring the legacy global tier.
+    let controllerDef: SymbolDefinition | undefined;
+    if (route.controllerQualifiedName) {
+      controllerDef = resolveControllerByQualifiedName(model, route.controllerQualifiedName);
+    }
+    if (!controllerDef) {
+      const controllerDefs = model.types.lookupClassByName(route.controllerName);
+      if (controllerDefs.length !== 1) continue;
+      controllerDef = controllerDefs[0];
+    }
+
+    const confidence = ROUTE_EDGE_CONFIDENCE;
+
+    // Method must live in the controller's own file (the legacy emitter only
+    // accepted same-file method resolutions).
+    const methodDefs = model.symbols.lookupExactAll(controllerDef.filePath, route.methodName);
+    const methodId = methodDefs[0]?.nodeId;
+    const sourceId = generateId('File', route.filePath);
+
+    if (!methodId) {
+      const guessedId = generateId('Method', `${controllerDef.filePath}:${route.methodName}`);
+      const relId = generateId('CALLS', `${sourceId}:route->${guessedId}`);
+      graph.addRelationship({
+        id: relId,
+        sourceId,
+        targetId: guessedId,
+        type: 'CALLS',
+        confidence: confidence * 0.8,
+        reason: 'laravel-route',
+      });
+      continue;
+    }
+
+    const relId = generateId('CALLS', `${sourceId}:route->${methodId}`);
+    graph.addRelationship({
+      id: relId,
+      sourceId,
+      targetId: methodId,
+      type: 'CALLS',
+      confidence,
+      reason: 'laravel-route',
+    });
+  }
+
+  onProgress?.(extractedRoutes.length, extractedRoutes.length);
+};
+
+/**
+ * Resolve each route's handler to a real symbol UID, keyed by the route's
+ * `(method, url)` identity (`routeNodeKey` — the same key the routes phase uses
+ * for the `Route` node). This is the Part 2 (#2138) groundwork that lets
+ * `HttpRouteExtractor.extractProvidersGraph` read the handler symbol from the
+ * graph instead of re-parsing source via `getDetections()`.
+ *
+ * Two route shapes, one resolution target — `(filePath, name) → nodeId`:
+ *   - Laravel framework routes (`ExtractedRoute`) carry `controllerName` +
+ *     `methodName`; resolve the controller (qualified-first) then the method in
+ *     the controller's own file (mirrors `processRoutesFromExtracted`).
+ *   - Decorator routes (`ExtractedDecoratorRoute`, e.g. Spring/FastAPI) carry
+ *     `handlerName` (the decorated method, captured at extraction); resolve it
+ *     directly in the route's own file.
+ *
+ * Production declarations take precedence over test declarations; equal-priority
+ * candidates remain first-writer-wins. The selected declaration reserves its key **even when its
+ * handler is unresolvable**, so a losing route can never donate its handler.
+ * When supplied, `selectedRoutes` receives the admitted winners for the routes
+ * phase, keeping node provenance and handler provenance identical.
+ * Keying is `routeNodeKey(method, url)` (#2289): a
+ * same-URL multi-verb pair (`GET /x` + `POST /x`) resolves two handlers, one per
+ * node; method-less / wildcard routes key by URL alone, byte-identical to the
+ * pre-#2289 behavior. Routes whose handler cannot be *uniquely* resolved (no
+ * name, zero matches, or an ambiguous same-name match) carry no
+ * `handlerSymbolId`; the extractor then falls back to source scan for that route
+ * (fail-open, no regression, never a wrong handler). A decorator route that
+ * names the range of its handler's declaration (`handlerRange`) settles a
+ * same-name match with it: the definition starting at that position, or none.
+ */
+export function resolveRouteHandlerSymbols(
+  model: SemanticModel,
+  extractedRoutes: readonly ExtractedRoute[],
+  decoratorRoutes: readonly ExtractedDecoratorRoute[],
+  routeContext?: RouteHandlerResolutionContext,
+  selectedRoutes?: Set<ExtractedRoute | ExtractedDecoratorRoute>,
+): Map<string, string> {
+  const out = new Map<string, string>();
+  const claimed = new Map<string, ExtractedRoute | ExtractedDecoratorRoute>();
+  const admittedDecoratorRoutes = reconcileDispatchGuardRoutes(decoratorRoutes);
+
+  // Resolve a single same-file symbol by name. Exactly one match → its nodeId.
+  // Zero or many matches → undefined (fail-open). tRPC same-name handlers
+  // use pickSameFileHandler at the controller-less call site instead.
+  const uniqueSymbolId = (filePath: string, name: string): string | undefined => {
+    const defs = model.symbols.lookupExactAll(filePath, name);
+    return defs.length === 1 ? defs[0]?.nodeId : undefined;
+  };
+
+  const uniqueById = (defs: readonly SymbolDefinition[]): SymbolDefinition | undefined => {
+    const byId = new Map(defs.map((def) => [def.nodeId, def]));
+    return byId.size === 1 ? byId.values().next().value : undefined;
+  };
+
+  // The one definition that starts where `range` does. Two methods of one
+  // name can share a line, never a position. Graph nodes store a 0-based
+  // `startLine`; a `Range` line is 1-based. No position reader, or no
+  // definition at that position → undefined: the nearest one is another
+  // declaration.
+  // lookupExactAll returns the bucket itself. The graph and its symbols are fixed
+  // during this invocation; a subsequent resolution gets a fresh cache.
+  const handlerPositions = new Map<
+    readonly SymbolDefinition[],
+    Map<string, SymbolDefinition | null>
+  >();
+  const declaredAt = (defs: readonly SymbolDefinition[], range: Range): string | undefined => {
+    const startLine = routeContext?.nodeStartLine;
+    const startColumn = routeContext?.nodeStartColumn;
+    if (startLine === undefined || startColumn === undefined) return undefined;
+    let positions = handlerPositions.get(defs);
+    if (!positions) {
+      positions = indexHandlerPositions(defs, startLine, startColumn);
+      handlerPositions.set(defs, positions);
+    }
+    return positions.get(`${toZeroBasedLine(range.startLine)}:${range.startCol}`)?.nodeId;
+  };
+
+  const routeCallables = (defs: readonly SymbolDefinition[]): readonly SymbolDefinition[] =>
+    routeCallableDefs(defs);
+
+  const exportedRouteCallables = (
+    defs: readonly SymbolDefinition[],
+  ): readonly SymbolDefinition[] =>
+    routeContext === undefined
+      ? []
+      : routeCallables(defs).filter((def) => routeContext.isExportedSymbol(def.nodeId));
+
+  const filesByPath = new Map(routeContext?.files.map((file) => [file.filePath, file]) ?? []);
+
+  const uniqueImport = (filePath: string, localName: string): ParsedImport | undefined => {
+    const matches = (filesByPath.get(filePath)?.parsedImports ?? []).filter(
+      (parsedImport) =>
+        'localName' in parsedImport &&
+        parsedImport.localName === localName &&
+        parsedImport.kind !== 'dynamic-unresolved',
+    );
+    return matches.length === 1 ? matches[0] : undefined;
+  };
+
+  const importedTarget = (
+    filePath: string,
+    localName: string,
+  ): { parsedImport: ParsedImport; targetFile: string } | undefined => {
+    if (routeContext === undefined) return undefined;
+    const parsedImport = uniqueImport(filePath, localName);
+    if (parsedImport === undefined) return undefined;
+    const targetFile = routeContext.resolveImportTarget(parsedImport, filePath);
+    return targetFile === null ? undefined : { parsedImport, targetFile };
+  };
+
+  const resolveDataRouteHandler = (filePath: string, designator: string): string | undefined => {
+    const parts = designator.split('.');
+    if (parts.length === 1) {
+      const local = uniqueById(routeCallables(model.symbols.lookupExactAll(filePath, designator)));
+      if (local !== undefined) return local.nodeId;
+
+      const imported = importedTarget(filePath, designator);
+      if (
+        imported === undefined ||
+        imported.parsedImport.kind === 'namespace' ||
+        imported.parsedImport.kind === 'wildcard' ||
+        !('importedName' in imported.parsedImport)
+      ) {
+        return undefined;
+      }
+      if (imported.parsedImport.importedName === 'default') {
+        // ParsedFile does not carry explicit default-export provenance. Fail
+        // closed rather than infer an unrelated named export from the module.
+        return undefined;
+      }
+      return uniqueById(
+        exportedRouteCallables(
+          model.symbols.lookupExactAll(imported.targetFile, imported.parsedImport.importedName),
+        ),
+      )?.nodeId;
+    }
+    if (parts.length !== 2) return undefined;
+
+    const [receiver, member] = parts;
+    const localOwner = uniqueById(model.symbols.lookupExactAll(filePath, receiver));
+    if (localOwner !== undefined) {
+      return uniqueById(model.methods.lookupAllByOwner(localOwner.nodeId, member))?.nodeId;
+    }
+
+    const imported = importedTarget(filePath, receiver);
+    if (imported === undefined || imported.parsedImport.kind === 'wildcard') return undefined;
+    if (imported.parsedImport.kind === 'namespace') {
+      return uniqueById(
+        exportedRouteCallables(model.symbols.lookupExactAll(imported.targetFile, member)),
+      )?.nodeId;
+    }
+    if (!('importedName' in imported.parsedImport)) return undefined;
+    if (imported.parsedImport.importedName === 'default') return undefined;
+    const owner = uniqueById(
+      model.symbols
+        .lookupExactAll(imported.targetFile, imported.parsedImport.importedName)
+        .filter((def) => routeContext?.isExportedSymbol(def.nodeId) === true),
+    );
+    return owner === undefined
+      ? undefined
+      : uniqueById(model.methods.lookupAllByOwner(owner.nodeId, member))?.nodeId;
+  };
+
+  const claim = (route: ExtractedRoute | ExtractedDecoratorRoute, symbolId: string | undefined) => {
+    // An empty path is a valid, pathless mapping and normalizes to either `/`
+    // or its class/router prefix. Only null means the extractor had no route.
+    if (route.routePath === null) return;
+    const url = normalizeExtractedRoutePath(route.routePath, route.prefix ?? null);
+    const key = routeNodeKey(normalizeRouteMethod(route.httpMethod), url);
+    const previous = claimed.get(key);
+    if (previous && (!isTestRouteFile(previous.filePath) || isTestRouteFile(route.filePath)))
+      return;
+    if (previous) selectedRoutes?.delete(previous);
+    claimed.set(key, route);
+    selectedRoutes?.add(route);
+    out.delete(key);
+    if (symbolId) out.set(key, symbolId);
+  };
+
+  // Laravel framework routes — controller class + method name.
+  for (const route of extractedRoutes) {
+    // Match the routes phase's admission rule for extracted declarations.
+    if (!route.routePath) continue;
+    let methodId: string | undefined;
+    if (route.controllerName && route.methodName) {
+      let controllerDef: SymbolDefinition | undefined;
+      if (route.controllerQualifiedName) {
+        controllerDef = resolveControllerByQualifiedName(model, route.controllerQualifiedName);
+      }
+      if (!controllerDef) {
+        const controllerDefs = model.types.lookupClassByName(route.controllerName);
+        if (controllerDefs.length === 1) controllerDef = controllerDefs[0];
+      }
+      if (controllerDef) methodId = uniqueSymbolId(controllerDef.filePath, route.methodName);
+    } else if (!route.controllerName && route.methodName) {
+      methodId = pickSameFileHandler(
+        model.symbols.lookupExactAll(route.filePath, route.methodName),
+        route,
+        routeContext?.nodeStartLine,
+      )?.nodeId;
+    }
+    claim(route, methodId);
+  }
+
+  const dataHandlerByRoute = new Map<ExtractedDecoratorRoute, string>();
+  const dataHandlersByIdentity = new Map<
+    string,
+    { handlers: Set<string>; hasUnresolved: boolean }
+  >();
+  const dataIdentity = (dr: ExtractedDecoratorRoute): string => {
+    const url = normalizeExtractedRoutePath(dr.routePath, dr.prefix ?? null);
+    return `${Number(isTestRouteFile(dr.filePath))}:${routeNodeKey(normalizeRouteMethod(dr.httpMethod), url)}`;
+  };
+  for (const dr of admittedDecoratorRoutes) {
+    if (dr.source !== DATA_ROUTE_TABLE_SOURCE || !dr.handlerName || !dr.routePath) continue;
+    const handlerId = resolveDataRouteHandler(dr.filePath, dr.handlerName);
+    // Conflicting test handlers must not invalidate a production table.
+    // Ambiguity is still rejected within each priority tier.
+    const key = dataIdentity(dr);
+    const state = dataHandlersByIdentity.get(key) ?? {
+      handlers: new Set<string>(),
+      hasUnresolved: false,
+    };
+    if (handlerId === undefined) {
+      state.hasUnresolved = true;
+    } else {
+      dataHandlerByRoute.set(dr, handlerId);
+      state.handlers.add(handlerId);
+    }
+    dataHandlersByIdentity.set(key, state);
+  }
+
+  // A language that resolves its own handlers sees only this seam: the
+  // model, and the workspace files an import local name resolves to.
+  const importTargetsFor = (fromFile: string, localName: string): readonly string[] => {
+    const parsedImport = uniqueImport(fromFile, localName);
+    if (parsedImport === undefined || routeContext?.resolveImportTargets === undefined) return [];
+    return routeContext.resolveImportTargets(parsedImport, fromFile);
+  };
+
+  const providerContext = {
+    model,
+    importTargetsFor,
+    routeHookConfig: routeContext?.routeHookConfig,
+  };
+  const decoratorHandlerId = (dr: ExtractedDecoratorRoute): string | undefined => {
+    if (dr.source === DATA_ROUTE_TABLE_SOURCE) return dataHandlerByRoute.get(dr);
+    const providerHandler = routeContext?.providerRouteHandler?.(dr.filePath);
+    if (providerHandler) return providerHandler(dr, providerContext);
+    if (!dr.handlerName) return undefined;
+    // An inherited handler is declared in another file than the route's own,
+    // where another class may declare a method of the same name.
+    const defs = model.symbols.lookupExactAll(dr.handlerFilePath ?? dr.filePath, dr.handlerName);
+    if (defs.length <= 1) return defs[0]?.nodeId;
+    return dr.handlerRange === undefined ? undefined : declaredAt(defs, dr.handlerRange);
+  };
+
+  // Decorator routes (Spring / FastAPI / generic) — the decorated handler in
+  // the route's own file, unless the route's language resolves its own
+  // handlers. Data tables additionally suppress an identity when duplicate
+  // entries resolve to different handlers: recording either one would invent a
+  // single-winner dispatch that the loop does not prove.
+  for (const dr of admittedDecoratorRoutes) {
+    const handlerId = decoratorHandlerId(dr);
+    // An unproven data-table entry never becomes a Route node, so it must not
+    // reserve the identity and suppress a later, valid framework declaration.
+    if (dr.source === DATA_ROUTE_TABLE_SOURCE && handlerId === undefined) continue;
+    if (dr.source === DATA_ROUTE_TABLE_SOURCE && dr.routePath) {
+      const state = dataHandlersByIdentity.get(dataIdentity(dr));
+      if (state === undefined || state.hasUnresolved || state.handlers.size !== 1) continue;
+    }
+    claim(dr, handlerId);
+  }
+
+  return out;
+}
+
+/** Common method names on response/data objects that are NOT property accesses */
+// Properties/methods to ignore when extracting consumer accessed keys from `data.X` patterns.
+// Avoids false positives from Fetch API, Array, Object, Promise, and DOM access on variables
+// that happen to share names with response variables (data, result, response, etc.).
+const RESPONSE_ACCESS_BLOCKLIST = new Set([
+  // Fetch/Response API
+  'json',
+  'text',
+  'blob',
+  'arrayBuffer',
+  'formData',
+  'ok',
+  'status',
+  'headers',
+  'clone',
+  // Promise
+  'then',
+  'catch',
+  'finally',
+  // Array
+  'map',
+  'filter',
+  'forEach',
+  'reduce',
+  'find',
+  'some',
+  'every',
+  'push',
+  'pop',
+  'shift',
+  'unshift',
+  'splice',
+  'slice',
+  'concat',
+  'join',
+  'sort',
+  'reverse',
+  'includes',
+  'indexOf',
+  // Object
+  'length',
+  'toString',
+  'valueOf',
+  'keys',
+  'values',
+  'entries',
+  // DOM methods — file-download patterns often reuse `data`/`response` variable names
+  'appendChild',
+  'removeChild',
+  'insertBefore',
+  'replaceChild',
+  'replaceChildren',
+  'createElement',
+  'getElementById',
+  'querySelector',
+  'querySelectorAll',
+  'setAttribute',
+  'getAttribute',
+  'removeAttribute',
+  'hasAttribute',
+  'addEventListener',
+  'removeEventListener',
+  'dispatchEvent',
+  'classList',
+  'className',
+  'parentNode',
+  'parentElement',
+  'childNodes',
+  'children',
+  'nextSibling',
+  'previousSibling',
+  'firstChild',
+  'lastChild',
+  'click',
+  'focus',
+  'blur',
+  'submit',
+  'reset',
+  'innerHTML',
+  'outerHTML',
+  'textContent',
+  'innerText',
+]);
+
+/**
+ * Extract property access keys from a consumer file's source code near fetch calls.
+ *
+ * Looks for destructuring (`const { data } = await res.json()`), property access
+ * (`response.data`), and optional chaining (`data?.key`). Returns deduplicated
+ * top-level property names accessed on the response. Scans the whole file, so
+ * all accessed keys are attributed to each fetch — acceptable for regex-based
+ * extraction.
+ */
+export const extractConsumerAccessedKeys = (content: string): string[] => {
+  const keys = new Set<string>();
+
+  // Pattern 1: Destructuring from .json() — const { key1, key2 } = await res.json()
+  // Also matches: const { key1, key2 } = await (await fetch(...)).json()
+  const destructurePattern =
+    /(?:const|let|var)\s+\{([^}]+)\}\s*=\s*(?:await\s+)?(?:\w+\.json\s*\(\)|(?:await\s+)?(?:fetch|axios|got)\s*\([^)]*\)(?:\.then\s*\([^)]*\))?(?:\.json\s*\(\))?)/g;
+  let match;
+  while ((match = destructurePattern.exec(content)) !== null) {
+    const destructuredBody = match[1];
+    // Extract identifiers from destructuring, handling renamed bindings (key: alias)
+    const keyPattern = /(\w+)\s*(?::\s*\w+)?/g;
+    let keyMatch;
+    while ((keyMatch = keyPattern.exec(destructuredBody)) !== null) {
+      keys.add(keyMatch[1]);
+    }
+  }
+
+  // Pattern 2: Destructuring from a data/result/response/json variable
+  // e.g., const { items, total } = data; or const { error } = result;
+  const dataVarDestructure =
+    /(?:const|let|var)\s+\{([^}]+)\}\s*=\s*(?:data|result|response|json|body|res)\b/g;
+  while ((match = dataVarDestructure.exec(content)) !== null) {
+    const destructuredBody = match[1];
+    const keyPattern = /(\w+)\s*(?::\s*\w+)?/g;
+    let keyMatch;
+    while ((keyMatch = keyPattern.exec(destructuredBody)) !== null) {
+      keys.add(keyMatch[1]);
+    }
+  }
+
+  // Pattern 3: Property access on common response variable names
+  // Matches: data.key, response.key, result.key, json.key, body.key
+  // Also matches optional chaining: data?.key
+  const propAccessPattern = /\b(?:data|response|result|json|body|res)\s*(?:\?\.|\.)(\w+)/g;
+  while ((match = propAccessPattern.exec(content)) !== null) {
+    const key = match[1];
+    // Skip common method calls that aren't property accesses
+    if (!RESPONSE_ACCESS_BLOCKLIST.has(key)) {
+      keys.add(key);
+    }
+  }
+
+  return [...keys];
+};
+
+/** Segments of a matching route that match the fetch URL by kind: static to static, dynamic to param. */
+const matchSpecificity = (fetchURL: string, routeURL: string): number => {
+  const fetchParts = fetchURL.split('/').filter(Boolean);
+  return routeURL
+    .split('/')
+    .filter(Boolean)
+    .filter(
+      (part, i) =>
+        part === fetchParts[i] || (/^[[:{]/.test(part) && fetchParts[i]?.startsWith('[')),
+    ).length;
+};
+
+/**
+ * The route node keys a normalized fetch URL links to. `[param]` matches any
+ * route segment, so `/api/analyze/[param]` matches both `/api/analyze/upload`
+ * and `/api/analyze/:jobId`: take the route whose segments match by kind most
+ * often. A tie (`/api/[param]` against `/api/foo` and `/api/bar`) has no
+ * evidence for either, so it links none.
+ */
+export const matchFetchRouteKeys = (
+  normalized: string,
+  routeUrlToKeys: Map<string, string[]>,
+): string[] | undefined => {
+  let best: string[] | undefined;
+  let bestScore = -1;
+  let tied = false;
+  for (const [routeURL, routeKeys] of routeUrlToKeys) {
+    if (!routeMatches(normalized, routeURL)) continue;
+    const score = matchSpecificity(normalized, routeURL);
+    tied = score === bestScore || (tied && score < bestScore);
+    if (score > bestScore) [best, bestScore] = [routeKeys, score];
+  }
+  return tied ? undefined : best;
+};
+
+/**
+ * Create FETCHES edges from extracted fetch() calls to matching Route nodes.
+ * When consumerContents is provided, extracts property access patterns from
+ * consumer files and encodes them in the edge reason field.
+ *
+ * Matching stays URL-only (#2289): a verb-less consumer (a `fetch()` call has
+ * no statically-known HTTP method) matches a route by URL and connects to
+ * **every** Route node sharing that URL — i.e. both the `GET /x` and `POST /x`
+ * nodes when a URL carries multiple verbs. `routeUrlToKeys` therefore maps each
+ * route URL to the list of `routeNodeKey` identities at that URL; a single-verb
+ * (or method-less) URL has a one-element list, keeping edges byte-identical to
+ * the pre-#2289 behavior.
+ *
+ * The edge is file-level. Its reason also names the callables that hold the
+ * request sites, one `|via:<id>` field each, under the same attribution as the
+ * R3-6 sink set (the parser's enclosing callable, else the innermost span):
+ * `api_impact` follows their CALLS edges one level up to list the callers of
+ * the requesting function (#3644). A site outside any callable adds no field,
+ * so a reason without attribution reads as before. An id that itself contains
+ * the field separator cannot be carried and is left out rather than split.
+ */
+export const processNextjsFetchRoutes = (
+  graph: KnowledgeGraph,
+  fetchCalls: ExtractedFetchCall[],
+  routeUrlToKeys: Map<string, string[]>, // routeURL → route node keys at that URL
+  consumerContents?: Map<string, string>, // filePath → file content
+) => {
+  // Pre-count how many route URLs each consumer file matches (for confidence
+  // attribution). Counts once per call that matches any URL — independent of how
+  // many verbs share that URL — so the multi-fetch heuristic is unchanged.
+  const routeCountByFile = new Map<string, number>();
+  for (const call of fetchCalls) {
+    const normalized = normalizeFetchURL(call.fetchURL);
+    if (!normalized) continue;
+    for (const routeURL of routeUrlToKeys.keys()) {
+      if (routeMatches(normalized, routeURL)) {
+        routeCountByFile.set(call.filePath, (routeCountByFile.get(call.filePath) ?? 0) + 1);
+        break;
+      }
+    }
+  }
+
+  const callables = new EnclosingCallableIndex(graph, new Set(fetchCalls.map((c) => c.filePath)));
+
+  // One edge per (consumer file, route node), in first-seen order. Several
+  // sites in one file for the same route share the edge, each contributing the
+  // callable that contains it.
+  const edges = new Map<
+    string,
+    { sourceId: string; targetId: string; filePath: string; via: Set<string> }
+  >();
+  for (const call of fetchCalls) {
+    const normalized = normalizeFetchURL(call.fetchURL);
+    if (!normalized) continue;
+
+    const routeKeys = matchFetchRouteKeys(normalized, routeUrlToKeys);
+    if (!routeKeys) continue;
+    const sourceId = generateId('File', call.filePath);
+    const callable = callables.of(call);
+
+    // Connect to every Route node at this URL (one per verb).
+    for (const routeKey of routeKeys) {
+      const targetId = generateId('Route', routeKey);
+      const id = generateId('FETCHES', `${sourceId}->${targetId}`);
+      let edge = edges.get(id);
+      if (edge === undefined) {
+        edge = { sourceId, targetId, filePath: call.filePath, via: new Set<string>() };
+        edges.set(id, edge);
+      }
+      if (callable !== undefined && !callable.includes('|')) edge.via.add(callable);
+    }
+  }
+
+  for (const [id, edge] of edges) {
+    // Extract consumer accessed keys if file content is available
+    let reason = 'fetch-url-match';
+    const content = consumerContents?.get(edge.filePath);
+    if (content) {
+      const accessedKeys = extractConsumerAccessedKeys(content);
+      if (accessedKeys.length > 0) {
+        reason = `${reason}|keys:${accessedKeys.join(',')}`;
+      }
+    }
+
+    // Encode multi-fetch count so downstream can set confidence
+    const fetchCount = routeCountByFile.get(edge.filePath) ?? 1;
+    if (fetchCount > 1) {
+      reason = `${reason}|fetches:${fetchCount}`;
+    }
+
+    for (const via of [...edge.via].sort(compareCodeUnits)) {
+      reason = `${reason}|via:${via}`;
+    }
+
+    graph.addRelationship({
+      id,
+      sourceId: edge.sourceId,
+      targetId: edge.targetId,
+      type: 'FETCHES',
+      confidence: 0.9,
+      reason,
+    });
+  }
+};

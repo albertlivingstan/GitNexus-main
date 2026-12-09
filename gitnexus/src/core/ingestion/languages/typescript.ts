@@ -1,0 +1,745 @@
+/**
+ * TypeScript and JavaScript language providers.
+ *
+ * Both languages share the same type extraction config (typescriptConfig)
+ * and export checker (tsExportChecker). They differ in file extensions, tree-sitter
+ * queries (TypeScript grammar has interface/type nodes), and language ID.
+ */
+
+import { SupportedLanguages } from 'gitnexus-shared';
+import { isBuiltin } from 'node:module';
+import type Parser from 'tree-sitter';
+import { blockCallableIdentity, unboundCallableName } from './typescript/unbound-callables.js';
+import { literalMethodName } from './typescript/identifiers.js';
+import type { CaptureMatch, NodeLabel, ParsedFile } from 'gitnexus-shared';
+import { defineLanguage } from '../language-provider.js';
+import type { AstFrameworkPatternConfig, LanguageProvider } from '../language-provider.js';
+import {
+  typescriptClassConfig,
+  javascriptClassConfig,
+  resolveTsJsEnclosingTypeOwner,
+  createTsJsClassExtractor,
+} from '../class-extractors/configs/typescript-javascript.js';
+import type { SyntaxNode } from '../utils/ast-helpers.js';
+import {
+  createLeadingDocDescriptionExtractor,
+  isCjsDefaultExportAssignment,
+  isPrototypeMemberAssignmentNode,
+} from '../utils/ast-helpers.js';
+import {
+  cjsExportedNameFor,
+  isModuleLevelThisAssignment,
+  isModuleLevelThisExport,
+  isShadowedCjsExportAssignmentNode,
+} from './typescript/cjs-export-assignment.js';
+import { collectCommonJsModuleKind, withCommonJsModuleKind } from './typescript/module-kind.js';
+
+const rootOf = (node: SyntaxNode): SyntaxNode | undefined =>
+  (node as { tree?: { rootNode?: SyntaxNode } }).tree?.rootNode;
+
+/** `exports.X = fn` where the module already declares `X` — see #2723. */
+const isShadowedCjsExportNode = (node: SyntaxNode): boolean => {
+  const root = rootOf(node);
+  return root !== undefined && isShadowedCjsExportAssignmentNode(node, root);
+};
+
+/**
+ * Label for a `<receiver>.<member> = <function>` capture (#2723 follow-up).
+ *
+ * The member-assignment queries match ANY identifier receiver, because an
+ * `exports` alias (`const e = exports; e.foo = fn`) cannot be pinned in the
+ * query. Everything that is not a recognised shape is dropped HERE — without
+ * that, every `obj.handler = function () {}` in every JS/TS file would emit a
+ * spurious top-level `Function` named `handler`.
+ *
+ * Recognised: a CJS export (direct, `module.exports`, or via a module-scope
+ * alias) stays a Function; a prototype or `this` member becomes a Method; a
+ * CJS export shadowing a name the module already declares emits nothing.
+ */
+const memberAssignmentLabel = (node: SyntaxNode): NodeLabel | null => {
+  const root = rootOf(node);
+
+  // Module-level `this.X = fn` in CommonJS IS `module.exports.X = fn`, so it
+  // is an exported Function, not an instance member. Checked before the
+  // Method branch, which would otherwise claim every `this` receiver.
+  if (root !== undefined && isModuleLevelThisExport(node, root)) return 'Function';
+  // `module.exports = fn` — the module itself is the callable.
+  if (isCjsDefaultExportAssignment(node)) return 'Function';
+  // A module-level `this` member in ESM or a no-signal file is neither an
+  // export (top-level `this` is undefined) nor an instance member. Emitting a
+  // Method there minted an ownerless node (#2729 review F13).
+  if (isModuleLevelThisAssignment(node)) return null;
+  if (isPrototypeMemberAssignmentNode(node)) return 'Method';
+  if (isShadowedCjsExportNode(node)) return null;
+
+  const value = node.childForFieldName('right');
+  if (root === undefined || value === null) return null;
+
+  return cjsExportedNameFor(value, root) !== null ? 'Function' : null;
+};
+import { createTypeScriptCfgVisitor } from '../cfg/visitors/typescript.js';
+import { typeConfig as typescriptConfig } from '../type-extractors/typescript.js';
+import { tsExportChecker } from '../export-detection.js';
+import { TYPESCRIPT_QUERIES, JAVASCRIPT_QUERIES } from '../tree-sitter-queries.js';
+import { typescriptFieldExtractor } from '../field-extractors/typescript.js';
+import { createFieldExtractor } from '../field-extractors/generic.js';
+import { javascriptConfig } from '../field-extractors/configs/typescript-javascript.js';
+import { createMethodExtractor } from '../method-extractors/generic.js';
+import { withMergedInterfaceMethodIds } from './typescript/interface-method-ids.js';
+import {
+  typescriptMethodConfig,
+  javascriptMethodConfig,
+} from '../method-extractors/configs/typescript-javascript.js';
+import { createVariableExtractor } from '../variable-extractors/generic.js';
+import {
+  typescriptVariableConfig,
+  javascriptVariableConfig,
+} from '../variable-extractors/configs/typescript-javascript.js';
+import { createCallExtractor } from '../call-extractors/generic.js';
+import {
+  typescriptCallConfig,
+  javascriptCallConfig,
+} from '../call-extractors/configs/typescript-javascript.js';
+import {
+  ARRAY_METHOD_HOC_BLOCKLIST_SET,
+  DEFAULT_EXPORT_IDENTIFIER_BLOCKLIST_SET,
+  deriveDefaultExportHocName,
+  isBlockedCallbackRegistrationCall,
+  isRegistrationHandle,
+} from '../ts-js-hoc-utils.js';
+import {
+  emitTsScopeCaptures,
+  interpretTsImport,
+  interpretTsTypeBinding,
+  tsBindingScopeFor,
+  tsImportOwningScope,
+  tsReceiverBinding,
+  typescriptMergeBindings,
+  typescriptArityCompatibility,
+  resolveTsImportTarget,
+} from './typescript/index.js';
+import {
+  emitJsScopeCaptures,
+  interpretJsImport,
+  interpretJsTypeBinding,
+  jsBindingScopeFor,
+  jsImportOwningScope,
+  jsReceiverBinding,
+  jsMergeBindings,
+  jsArityCompatibility,
+} from './javascript/index.js';
+import { extractDispatchGuardRoutes } from '../route-extractors/dispatch-guard.js';
+import { extractDataRouteTableRoutes } from '../route-extractors/data-route-table.js';
+import { extractNestInheritanceFacts, extractNestRoutes } from './typescript/nest.js';
+import {
+  resolveNestInheritedRoutes,
+  type NestInheritanceFacts,
+} from '../route-extractors/nest-inherited-routes.js';
+import {
+  createFetchWrapperContext,
+  type FetchWrapperContext,
+} from '../route-extractors/fetch-wrapper.js';
+import { extractFrameworkRouteFacts } from '../route-extractors/framework-route-facts.js';
+import { resolveProjectFrameworkRouteFacts } from '../route-extractors/framework-route-paths.js';
+import { extractTrpcRoutes, shouldScanForTrpcRoutes } from '../route-extractors/trpc.js';
+import { extractConvexEndpointProperties } from './typescript/convex-endpoint-metadata.js';
+import { extractToolDefinitions } from './typescript/tool-definitions.js';
+import { typescriptRenameProvider } from './typescript/rename.js';
+
+const extractJsTsRoutes = (...args: Parameters<typeof extractDispatchGuardRoutes>) => [
+  ...extractDispatchGuardRoutes(...args),
+  ...extractDataRouteTableRoutes(...args),
+  ...extractNestRoutes(...args),
+];
+
+/**
+ * Routes only all files together establish: framework mounts, and the NestJS
+ * handlers a controller inherits from a base class in another file. Both
+ * providers share this one function, which is what groups their facts.
+ */
+const resolveJsTsRouteFacts: NonNullable<LanguageProvider['resolveRouteFacts']> = (
+  files,
+  context,
+) => [
+  ...resolveProjectFrameworkRouteFacts(files, context),
+  ...resolveNestInheritedRoutes(
+    files.flatMap(({ filePath, facts }) => {
+      const nest = (facts as { nest?: NestInheritanceFacts }).nest;
+      return nest === undefined ? [] : [{ filePath, facts: nest }];
+    }),
+    context.resolveImportTargets,
+  ),
+];
+
+const extractJsTsTextRoutes = (path: string, content: string) =>
+  shouldScanForTrpcRoutes(path) ? extractTrpcRoutes(path, content) : [];
+
+const pairKeyName = (keyNode: SyntaxNode | null | undefined): string | null => {
+  if (!keyNode) return null;
+  if (keyNode.type === 'property_identifier' || keyNode.type === 'identifier') {
+    return keyNode.text;
+  }
+  if (keyNode.type === 'string') {
+    return keyNode.children?.find((c: SyntaxNode) => c.type === 'string_fragment')?.text ?? null;
+  }
+  return null;
+};
+
+// Graph method metadata uses the same literal keys as the definition query.
+const tsJsMethodNames = {
+  extractLiteralName: (node: SyntaxNode, filePath?: string) =>
+    literalMethodName(node.childForFieldName('name'), filePath),
+  extractName(node: SyntaxNode) {
+    const key = node.childForFieldName('name');
+    return key?.type === 'computed_property_name' ? undefined : key?.text;
+  },
+};
+
+/**
+ * TypeScript/JavaScript: arrow_function and function_expression are
+ * anonymous AST nodes — they take their name from the surrounding
+ * declarative context.
+ *
+ * Recognised contexts:
+ *   - `const foo = () => {}` (variable_declarator) → "foo"
+ *   - `{ addItem: (item) => ... }` (pair / property_assignment) → "addItem"
+ *     Covers Zustand stores, TanStack Query factories, React Context
+ *     providers, and most other HOF-heavy idioms (issue #1166).
+ *   - `const X = HOC((args) => { ... })` (arguments → call_expression →
+ *     variable_declarator) → "X". Covers `React.forwardRef`, `memo`,
+ *     `useCallback`, `useMemo`, `observer`, `debounce`, and other HOC
+ *     factories that wrap their behaviour-defining arrow. Without this
+ *     branch, every shadcn/Radix UI component (`const Button =
+ *     React.forwardRef(...)`) registered as an anonymous arrow with
+ *     calls inside falling back to File-level attribution. The same
+ *     applied to all `useCallback` / `useMemo` callbacks bound to a
+ *     const — the sole way to give them a named caller anchor.
+ *
+ * Bare expression-statement callbacks and returned function expressions get
+ * their own name or a position name. Other contexts without a static name
+ * (computed keys, return-from-arrow positions) return null. The parent walk in
+ * findEnclosingFunctionId then continues up to the next named ancestor
+ * (or to the file).
+ */
+const tsExtractFunctionName = (
+  node: SyntaxNode,
+  filePath?: string,
+): { funcName: string | null; label: NodeLabel; identityName?: string | null } | null => {
+  if (
+    node.type === 'method_definition' ||
+    node.type === 'method_signature' ||
+    node.type === 'abstract_method_signature'
+  ) {
+    const funcName = literalMethodName(node.childForFieldName('name'), filePath);
+    return funcName === undefined ? null : { funcName, label: 'Method' };
+  }
+  if (node.type !== 'arrow_function' && node.type !== 'function_expression') return null;
+
+  const unboundName = unboundCallableName(node);
+  if (unboundName !== undefined)
+    return {
+      funcName: unboundName,
+      label: 'Function',
+      ...(node.childForFieldName('name') === null ? { identityName: null } : {}),
+    };
+
+  const parent = node.parent;
+  if (!parent) return null;
+
+  if (parent.type === 'variable_declarator') {
+    let nameNode = parent.childForFieldName?.('name');
+    if (!nameNode) {
+      for (let i = 0; i < parent.childCount; i++) {
+        const c = parent.child(i);
+        if (c?.type === 'identifier') {
+          nameNode = c;
+          break;
+        }
+      }
+    }
+    const funcName = nameNode?.text ?? null;
+    const identityName = funcName ? blockCallableIdentity(parent, funcName) : undefined;
+    return { funcName, label: 'Function', ...(identityName && { identityName }) };
+  }
+
+  // Object property pair: `{ addItem: (item) => ... }`.
+  // tree-sitter-typescript uses `pair`; tree-sitter-javascript also exposes
+  // `pair`. (Older grammars used `property_assignment`; we accept both.)
+  if (parent.type === 'pair' || parent.type === 'property_assignment') {
+    // computed_property_name (`[ACTION_KEY]`) and other dynamic keys have
+    // no static name — pairKeyName returns null and we stay anonymous.
+    return { funcName: pairKeyName(parent.childForFieldName?.('key')), label: 'Function' };
+  }
+
+  // HOC-wrapped variable declarations: `const Button = forwardRef((p, r) => { ... })`,
+  // `const handleClick = useCallback(() => doStuff(), [deps])`,
+  // `const Card = React.memo((props) => { ... })`. The arrow's `parent` is
+  // `arguments`, grandparent is `call_expression`, great-grandparent is
+  // `variable_declarator`. Walk the chain up and take the variable's name
+  // — the meaningful identifier the developer wrote on the LHS. Mirrors
+  // the four registry-primary patterns in `typescript/query.ts`.
+  //
+  // NOTE: Excludes common array methods (map, filter, reduce, etc.) to avoid
+  // false positives like `const x = arr.map(a => ...)` being classified as
+  // Function when it's actually a Const holding an array.
+  if (parent.type === 'arguments') {
+    const callExpr = parent.parent;
+    if (!callExpr || callExpr.type !== 'call_expression') {
+      return { funcName: null, label: 'Function' };
+    }
+
+    // Check if callee is a member_expression calling an array method
+    const callee = callExpr.childForFieldName?.('function');
+    if (callee?.type === 'member_expression') {
+      const property = callee.childForFieldName?.('property');
+      if (
+        property?.type === 'property_identifier' &&
+        ARRAY_METHOD_HOC_BLOCKLIST_SET.has(property.text)
+      ) {
+        return { funcName: null, label: 'Function' };
+      }
+    }
+
+    const declarator = callExpr.parent;
+
+    // Existing path: const X = HOC(arrow)
+    if (declarator?.type === 'variable_declarator') {
+      if (isRegistrationHandle(declarator)) return { funcName: null, label: 'Function' };
+      const nameNode = declarator.childForFieldName?.('name');
+      if (nameNode?.type === 'identifier') {
+        const funcName = nameNode.text;
+        const identityName = blockCallableIdentity(declarator, funcName);
+        return { funcName, label: 'Function', ...(identityName && { identityName }) };
+      }
+      return { funcName: null, label: 'Function' };
+    }
+
+    // export default HOC(arrow) — name it from the file, not the wrapper.
+    // This keeps route handlers and wrapped defaults navigable without
+    // collapsing every file onto names like `memo` or `defineEventHandler`.
+    if (declarator?.type === 'export_statement') {
+      if (callee?.type === 'identifier') {
+        if (DEFAULT_EXPORT_IDENTIFIER_BLOCKLIST_SET.has(callee.text)) {
+          return { funcName: null, label: 'Function' };
+        }
+        return {
+          funcName: filePath ? deriveDefaultExportHocName(filePath) : null,
+          label: 'Function',
+        };
+      }
+      // Member-expression callees like React.memo keep the same file-derived
+      // name, with array-like helpers excluded above.
+      if (callee?.type === 'member_expression') {
+        return {
+          funcName: filePath ? deriveDefaultExportHocName(filePath) : null,
+          label: 'Function',
+        };
+      }
+      return { funcName: null, label: 'Function' };
+    }
+
+    // HOC-wrapped pair: `create: procedure.mutation(async ({ input }) => { ... })`.
+    // tRPC and similar frameworks wrap callbacks inside .mutation()/.query() calls
+    // that are themselves pair values. The arrow's parent is `arguments`,
+    // grandparent is `call_expression`, great-grandparent is `pair`.
+    if (declarator?.type === 'pair' || declarator?.type === 'property_assignment') {
+      if (isBlockedCallbackRegistrationCall(callExpr)) {
+        return { funcName: null, label: 'Function' };
+      }
+      return { funcName: pairKeyName(declarator.childForFieldName?.('key')), label: 'Function' };
+    }
+
+    return { funcName: null, label: 'Function' };
+  }
+
+  return { funcName: null, label: 'Function' };
+};
+
+const skipRegistrationHandleFunction: NonNullable<
+  LanguageProvider['shouldSkipDefinitionCapture']
+> = (captures, label) => label === 'Function' && isRegistrationHandle(captures.name?.parent);
+
+export const BUILT_INS: ReadonlySet<string> = new Set([
+  'console',
+  'log',
+  'warn',
+  'error',
+  'info',
+  'debug',
+  'setTimeout',
+  'setInterval',
+  'clearTimeout',
+  'clearInterval',
+  'parseInt',
+  'parseFloat',
+  'isNaN',
+  'isFinite',
+  'encodeURI',
+  'decodeURI',
+  'encodeURIComponent',
+  'decodeURIComponent',
+  'JSON',
+  'parse',
+  'stringify',
+  'Object',
+  'Array',
+  'String',
+  'Number',
+  'Boolean',
+  'Symbol',
+  'BigInt',
+  'Map',
+  'Set',
+  'WeakMap',
+  'WeakSet',
+  'Promise',
+  'resolve',
+  'reject',
+  'then',
+  'catch',
+  'finally',
+  'Math',
+  'Date',
+  'RegExp',
+  'Error',
+  'require',
+  'import',
+  'export',
+  'fetch',
+  'Response',
+  'Request',
+  'useState',
+  'useEffect',
+  'useCallback',
+  'useMemo',
+  'useRef',
+  'useContext',
+  'useReducer',
+  'useLayoutEffect',
+  'useImperativeHandle',
+  'useDebugValue',
+  'createElement',
+  'createContext',
+  'createRef',
+  'forwardRef',
+  'memo',
+  'lazy',
+  'map',
+  'filter',
+  'reduce',
+  'forEach',
+  'find',
+  'findIndex',
+  'some',
+  'every',
+  'includes',
+  'indexOf',
+  'slice',
+  'splice',
+  'concat',
+  'join',
+  'split',
+  'push',
+  'pop',
+  'shift',
+  'unshift',
+  'sort',
+  'reverse',
+  'keys',
+  'values',
+  'entries',
+  'assign',
+  'freeze',
+  'seal',
+  'hasOwnProperty',
+  'toString',
+  'valueOf',
+]);
+
+/**
+ * Host objects a JavaScript runtime supplies as globals, for
+ * `LanguageProvider.externalReceiverNames`: a dropped receiver rooted at one
+ * (`document.body.appendChild`, `process.env.API_BASE`,
+ * `Buffer.from(raw).toString()`) reached code no index contains.
+ *
+ * Separate from `BUILT_INS`, which also filters CALLEE names out of the call
+ * graph — `process` there would drop every call to a program function named
+ * `process`. Here a name counts only when the program binds nothing by it at
+ * the site and declares nothing by it anywhere, so a `document` parameter or a
+ * module-level `function process()` keeps the receiver hedged.
+ *
+ * Host objects only, and only ones an application does not name its own
+ * values after: `location`, `history`, `self` and `crypto` are ordinary local
+ * names, and reaching them through `window` is already covered.
+ */
+export const EXTERNAL_RECEIVER_NAMES: ReadonlySet<string> = new Set([
+  // Browser host.
+  'window',
+  'document',
+  'navigator',
+  'localStorage',
+  'sessionStorage',
+  // Node host.
+  'process',
+  'Buffer',
+]);
+
+/**
+ * `this` is the only receiver keyword JavaScript and TypeScript bind, and it
+ * is bound by every function form except an arrow (#2701). The query files
+ * tag those forms with `@receiver-owner.this`; this hook just reads the tag,
+ * so the node-type list stays in the one place that already names grammar
+ * nodes. See `Scope.ownsReceivers` for what the marker does to the walk.
+ */
+const TS_OWNED_RECEIVERS: ReadonlySet<string> = new Set(['this']);
+
+const tsScopeOwnsReceivers = (match: CaptureMatch): ReadonlySet<string> | undefined =>
+  match['@receiver-owner.this'] === undefined ? undefined : TS_OWNED_RECEIVERS;
+
+// Keyed by tree, not ParsedFile: workers retain ParsedFiles for the whole chunk,
+// while a file's tree, and with it this AST-holding context, is released per file.
+const httpContexts = new WeakMap<
+  Parser.Tree,
+  { parsedFile: ParsedFile; lineOffset: number; context: FetchWrapperContext }
+>();
+function httpContext(
+  tree: Parser.Tree,
+  parsedFile: ParsedFile,
+  lineOffset: number,
+): FetchWrapperContext {
+  const cached = httpContexts.get(tree);
+  if (cached?.parsedFile === parsedFile && cached.lineOffset === lineOffset) return cached.context;
+  const context = createFetchWrapperContext(tree, parsedFile, lineOffset);
+  httpContexts.set(tree, { parsedFile, lineOffset, context });
+  return context;
+}
+const httpExtraction = {
+  extractRouteFacts: (tree: Parser.Tree, parsedFile: ParsedFile, lineOffset: number) => {
+    const facts = extractFrameworkRouteFacts(
+      tree,
+      parsedFile,
+      lineOffset,
+      httpContext(tree, parsedFile, lineOffset).bindings,
+    );
+    const nest = extractNestInheritanceFacts(
+      tree,
+      parsedFile.filePath,
+      parsedFile.parsedImports,
+      lineOffset,
+    );
+    // One payload per file, so JS, TS and TSX stay one fact family.
+    return nest === undefined ? facts : { ...facts, nest };
+  },
+  extractFetchWrapperCalls: (tree: Parser.Tree, parsedFile: ParsedFile, lineOffset: number) =>
+    httpContext(tree, parsedFile, lineOffset).calls(),
+  extractFetchWrapperReexports: (tree: Parser.Tree, parsedFile: ParsedFile, lineOffset: number) =>
+    httpContext(tree, parsedFile, lineOffset).reexports(),
+  extractFetchWrapperFacts: (
+    definition: Parser.SyntaxNode,
+    name: Parser.SyntaxNode | undefined,
+    parsedFile: ParsedFile,
+    lineOffset: number,
+  ) => httpContext(definition.tree, parsedFile, lineOffset).facts(definition, name),
+};
+
+export const typescriptProvider = defineLanguage({
+  id: SupportedLanguages.TypeScript,
+  rename: typescriptRenameProvider,
+  extensions: ['.ts', '.tsx', '.mts', '.cts'],
+  entryPointPatterns: [/^use[A-Z]/],
+  astFrameworkPatterns: [
+    {
+      framework: 'nestjs',
+      entryPointMultiplier: 3.2,
+      reason: 'nestjs-decorator',
+      patterns: ['@Controller', '@Get', '@Post', '@Put', '@Delete', '@Patch'],
+    },
+    {
+      framework: 'expo-router',
+      entryPointMultiplier: 2.5,
+      reason: 'expo-router-navigation',
+      patterns: [
+        'router.push',
+        'router.replace',
+        'router.navigate',
+        'useRouter',
+        'useLocalSearchParams',
+        'useSegments',
+        'expo-router',
+      ],
+    },
+    {
+      framework: 'trpc',
+      entryPointMultiplier: 3.0,
+      reason: 'trpc-procedure',
+      patterns: ['initTRPC', 'createTRPCRouter', '@trpc/server', '@trpc/client'],
+    },
+  ] satisfies AstFrameworkPatternConfig[],
+  treeSitterQueries: TYPESCRIPT_QUERIES,
+  mroStrategy: 'depth-first',
+  separateStaticAndInstanceMethods: true,
+  typeConfig: typescriptConfig,
+  scopeOwnsReceivers: tsScopeOwnsReceivers,
+  exportChecker: tsExportChecker,
+  callExtractor: createCallExtractor(typescriptCallConfig),
+  fieldExtractor: typescriptFieldExtractor,
+  methodExtractor: withMergedInterfaceMethodIds(
+    createMethodExtractor({
+      ...typescriptMethodConfig,
+      ...tsJsMethodNames,
+      extractFunctionName: tsExtractFunctionName,
+    }),
+  ),
+  variableExtractor: createVariableExtractor(typescriptVariableConfig),
+  shouldSkipDefinitionCapture: skipRegistrationHandleFunction,
+  definitionPropertiesExtractor: extractConvexEndpointProperties,
+  classExtractor: createTsJsClassExtractor(typescriptClassConfig),
+  resolveContainerTypeOwner: resolveTsJsEnclosingTypeOwner,
+  // ── JSDoc → description (issue #2270). An exported decl is captured as the
+  //    inner declaration; its JSDoc precedes the wrapping `export_statement`. ──
+  descriptionExtractor: createLeadingDocDescriptionExtractor({
+    wrapperNodeTypes: ['export_statement'],
+  }),
+  builtInNames: BUILT_INS,
+  externalReceiverNames: EXTERNAL_RECEIVER_NAMES,
+  isExternalModuleSpecifier: isBuiltin,
+
+  // Member-assignment shapes are not free functions (#2723 follow-up). The
+  // capture arrives anchored on the assignment, so the shape is decided from
+  // the left-hand side:
+  //   - `Foo.prototype.bar = fn` / `this.bar = fn` -> a Method
+  //   - a CJS export shadowing a name the module already declares -> no node
+  //     at all, since the scope declaration that would reach it is suppressed
+  //     too (an orphan `Function` twin beside `class Dup {}` otherwise).
+  // Every other `definition.function` capture keeps its default label.
+  labelOverride: (functionNode, defaultLabel) =>
+    defaultLabel !== 'Function'
+      ? defaultLabel
+      : functionNode.type === 'assignment_expression'
+        ? memberAssignmentLabel(functionNode)
+        : defaultLabel,
+
+  // ── RFC #909 Ring 3: scope-based resolution hooks (RFC §5) ──────────
+  // TypeScript is the third migration after Python and C#. See
+  // ./typescript/index.ts for the full per-hook rationale and the
+  // canonical capture vocabulary in ./typescript/query.ts
+  // (TYPESCRIPT_SCOPE_QUERY constant).
+  emitScopeCaptures: withCommonJsModuleKind(emitTsScopeCaptures),
+  collectCaptureSideChannel: collectCommonJsModuleKind,
+  // CFG/PDG substrate (#2081 M1) — runs in the worker on a --pdg run.
+  cfgVisitor: createTypeScriptCfgVisitor(),
+  interpretImport: interpretTsImport,
+  interpretTypeBinding: interpretTsTypeBinding,
+  bindingScopeFor: tsBindingScopeFor,
+  importOwningScope: tsImportOwningScope,
+  // Merge precedence is decided from BindingRef origin + declaration
+  // space only. The central finalizer already calls this per (scope,
+  // name), so the Scope object itself intentionally does not affect
+  // TypeScript declaration merging.
+  mergeBindings: (_scope, bindings) => typescriptMergeBindings(bindings),
+  receiverBinding: tsReceiverBinding,
+  arityCompatibility: typescriptArityCompatibility,
+  resolveImportTarget: resolveTsImportTarget,
+  // A raw `node:http` server declares its routes by comparing the request path
+  // to a literal; nothing else in this pipeline can see that shape. TS and JS
+  // share the grammar, so they share the extractor.
+  extractDecoratorRoutes: extractJsTsRoutes,
+  ...httpExtraction,
+  resolveRouteFacts: resolveJsTsRouteFacts,
+  // Content-based (not AST): tRPC procedure routers are scanned from source text.
+  // Path-gate lives here (language provider), not in the shared parse worker.
+  extractTextRoutes: extractJsTsTextRoutes,
+  extractToolDefinitions,
+});
+
+export const javascriptProvider = defineLanguage({
+  id: SupportedLanguages.JavaScript,
+  rename: typescriptRenameProvider,
+  extensions: ['.js', '.jsx', '.mjs', '.cjs'],
+  entryPointPatterns: [/^use[A-Z]/],
+  astFrameworkPatterns: [
+    {
+      framework: 'nestjs',
+      entryPointMultiplier: 3.2,
+      reason: 'nestjs-decorator',
+      patterns: ['@Controller', '@Get', '@Post', '@Put', '@Delete', '@Patch'],
+    },
+    {
+      framework: 'trpc',
+      entryPointMultiplier: 3.0,
+      reason: 'trpc-procedure',
+      patterns: ['initTRPC', 'createTRPCRouter', '@trpc/server', '@trpc/client'],
+    },
+    {
+      framework: 'expo-router',
+      entryPointMultiplier: 2.5,
+      reason: 'expo-router-navigation',
+      patterns: [
+        'router.push',
+        'router.replace',
+        'router.navigate',
+        'useRouter',
+        'useLocalSearchParams',
+        'useSegments',
+        'expo-router',
+      ],
+    },
+  ] satisfies AstFrameworkPatternConfig[],
+  treeSitterQueries: JAVASCRIPT_QUERIES,
+  typeConfig: typescriptConfig,
+  scopeOwnsReceivers: tsScopeOwnsReceivers,
+  exportChecker: tsExportChecker,
+  callExtractor: createCallExtractor(javascriptCallConfig),
+  fieldExtractor: createFieldExtractor(javascriptConfig),
+  methodExtractor: createMethodExtractor({
+    ...javascriptMethodConfig,
+    ...tsJsMethodNames,
+    extractFunctionName: tsExtractFunctionName,
+  }),
+  variableExtractor: createVariableExtractor(javascriptVariableConfig),
+  shouldSkipDefinitionCapture: skipRegistrationHandleFunction,
+  definitionPropertiesExtractor: extractConvexEndpointProperties,
+  classExtractor: createTsJsClassExtractor(javascriptClassConfig),
+  resolveContainerTypeOwner: resolveTsJsEnclosingTypeOwner,
+  // ── JSDoc → description (issue #2270). An exported decl is captured as the
+  //    inner declaration; its JSDoc precedes the wrapping `export_statement`. ──
+  descriptionExtractor: createLeadingDocDescriptionExtractor({
+    wrapperNodeTypes: ['export_statement'],
+  }),
+  builtInNames: BUILT_INS,
+  externalReceiverNames: EXTERNAL_RECEIVER_NAMES,
+  isExternalModuleSpecifier: isBuiltin,
+
+  // Member-assignment shapes — see the TypeScript provider above.
+  labelOverride: (functionNode, defaultLabel) =>
+    defaultLabel !== 'Function'
+      ? defaultLabel
+      : functionNode.type === 'assignment_expression'
+        ? memberAssignmentLabel(functionNode)
+        : defaultLabel,
+
+  // ── RFC #909 Ring 3: scope-based resolution hooks (RFC §5) ──────────
+  // JavaScript is the fourth migration after Python, C#, and TypeScript.
+  // Hooks are thin wrappers over the TypeScript implementations where
+  // semantics are identical; JS-specific additions (CJS require(),
+  // JSDoc type bindings) live in ./javascript/captures.ts.
+  // See ./javascript/index.ts for the full per-module rationale.
+  emitScopeCaptures: withCommonJsModuleKind(emitJsScopeCaptures),
+  collectCaptureSideChannel: collectCommonJsModuleKind,
+  // CFG/PDG substrate (#2081 M1) — TS and JS share the same grammar family.
+  cfgVisitor: createTypeScriptCfgVisitor(),
+  interpretImport: interpretJsImport,
+  interpretTypeBinding: interpretJsTypeBinding,
+  bindingScopeFor: jsBindingScopeFor,
+  importOwningScope: jsImportOwningScope,
+  mergeBindings: (_scope, bindings) => jsMergeBindings(bindings),
+  receiverBinding: jsReceiverBinding,
+  arityCompatibility: jsArityCompatibility,
+  // See the TypeScript provider above.
+  extractDecoratorRoutes: extractJsTsRoutes,
+  ...httpExtraction,
+  resolveRouteFacts: resolveJsTsRouteFacts,
+  // Content-based (not AST): tRPC procedure routers are scanned from source text.
+  extractTextRoutes: extractJsTsTextRoutes,
+  extractToolDefinitions,
+});
