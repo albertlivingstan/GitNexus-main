@@ -334,6 +334,13 @@ export const DropZone = ({ onServerConnect }: DropZoneProps) => {
                 repos={detectedRepos}
                 onSelectRepo={connectToRepo}
                 onAnalyzeComplete={connectToRepo}
+                onReposChanged={(updated) => {
+                  setDetectedRepos(updated);
+                  if (updated.length === 0) {
+                    setPhase('analyze');
+                    autoConnectRan.current = false;
+                  }
+                }}
               />
             )}
             {displayPhase === 'success' && <SuccessCard />}
