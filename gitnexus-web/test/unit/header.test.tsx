@@ -209,6 +209,7 @@ describe('Header', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /reels/i }));
     await userEvent.click(screen.getAllByTitle('Delete reels')[1]);
+    await userEvent.click(screen.getByTestId('repo-switcher-delete-confirm'));
 
     expect(deleteRepo).toHaveBeenCalledWith('/workspace/group-b/reels');
     expect(onSwitchRepo).toHaveBeenCalledWith('/workspace/group-a/reels');
@@ -244,6 +245,7 @@ describe('Header', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /reels/i }));
     await userEvent.click(screen.getByTitle('Delete reels'));
+    await userEvent.click(screen.getByTestId('repo-switcher-delete-confirm'));
 
     expect(reloadMock).toHaveBeenCalledTimes(1);
     expect(window.location.search).not.toContain('repo=');
@@ -276,6 +278,7 @@ describe('Header', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /reels/i }));
     await userEvent.click(screen.getAllByTitle('Delete reels')[1]);
+    await userEvent.click(screen.getByTestId('repo-switcher-delete-confirm'));
 
     expect(deleteRepo).toHaveBeenCalledWith('/workspace/group-b/reels');
     expect(onSwitchRepo).toHaveBeenCalledWith('/workspace/group-a/reels');
@@ -323,5 +326,29 @@ describe('Header', () => {
     const label = screen.getByText(/^Re-analyzing /);
     expect(label.textContent).toMatch(/^Re-analyzing reels:/);
     expect(label.textContent).not.toContain('/ws/b/reels');
+  });
+
+  it('requires confirmation before deleting a repo from the switcher', async () => {
+    vi.mocked(deleteRepo).mockResolvedValue(undefined);
+    vi.mocked(fetchRepos).mockResolvedValue([makeRepo(0)]);
+
+    render(
+      <Header
+        availableRepos={[
+          { ...makeRepo(0), name: 'reels', path: '/ws/a/reels' },
+          { ...makeRepo(1), name: 'other', path: '/ws/b/other' },
+        ]}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /reels/i }));
+    const deleteButtons = screen.getAllByTestId('repo-switcher-delete');
+    await userEvent.click(deleteButtons[1]);
+
+    expect(deleteRepo).not.toHaveBeenCalled();
+    expect(screen.getByTestId('repo-switcher-delete-confirm')).toBeInTheDocument();
+
+    await userEvent.click(screen.getByTestId('repo-switcher-delete-confirm'));
+    expect(deleteRepo).toHaveBeenCalledWith('/ws/b/other');
   });
 });

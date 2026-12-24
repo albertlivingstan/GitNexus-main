@@ -1,7 +1,7 @@
 {
   "tabs": {
     "overview": "概览",
-    "ai": "Nexus AI",
+    "ai": "Rich AI",
     "shortcuts": "快捷键",
     "status": "状态栏",
     "graph": "图谱与节点",
@@ -56,7 +56,7 @@
     "threeWaysTitle": "三种探索方式",
     "wayInspect": "点击节点查看详情",
     "waySearch": "按名称或类型搜索",
-    "wayAsk": "向 Nexus AI 提出自然语言问题",
+    "wayAsk": "向 Rich AI 提出自然语言问题",
     "navigationTitle": "导航",
     "navZoom": "滚动缩放",
     "navPan": "点击并拖动进行平移",
@@ -82,15 +82,15 @@
     }
   },
   "ai": {
-    "title": "Nexus AI",
+    "title": "Rich AI",
     "semanticReady": "✓ 语义索引就绪",
-    "description": "仓库已完成索引，可进行语义查询。Nexus AI 理解代码结构和关系，而不只是文件名。",
+    "description": "仓库已完成索引，可进行语义查询。Rich AI 理解代码结构和关系，而不只是文件名。",
     "questions": {
       "dependencies": "“哪些文件依赖 auth 模块？”",
       "circular": "“找出这个仓库中的循环依赖”",
       "connected": "“哪些组件连接最密集？”",
       "imports": "“显示所有导入 useEffect 的文件”"
     },
-    "openPrompt": "点击右上角的 Nexus AI 按钮打开提问面板。"
+    "openPrompt": "点击右上角的 Rich AI 按钮打开提问面板。"
   }
 }

@@ -1,6 +1,6 @@
 {
   "tabs": {
-    "chat": "Nexus AI",
+    "chat": "Rich AI",
     "processes": "流程"
   },
   "suggestions": {
@@ -34,7 +34,7 @@
   },
   "roles": {
     "you": "你",
-    "assistant": "Nexus AI"
+    "assistant": "Rich AI"
   },
   "newBadge": "新"
 }

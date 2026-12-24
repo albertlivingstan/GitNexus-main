@@ -450,9 +450,10 @@ test('deleting one duplicate leaves the same-named sibling registered and loaded
   // case re-issue the delete by path, off-page, since the row is gone).
   await expect(async () => {
     if ((await inactiveRow.count()) > 0) {
-      // Delete icon is revealed on row hover.
+      // Delete icon is revealed on row hover, then confirmation is required.
       await inactiveRow.hover();
       await inactiveRow.locator('[data-testid="repo-switcher-delete"]').click();
+      await inactiveRow.locator('[data-testid="repo-switcher-delete-confirm"]').click();
     } else if ((await listDupes()).includes(dupePaths[1])) {
       await deleteRepoByPath(dupePaths[1]);
     }

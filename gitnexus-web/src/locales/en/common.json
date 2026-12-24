@@ -1,7 +1,7 @@
 {
   "app": {
     "name": "code",
-    "nexusAI": "Nexus AI"
+    "nexusAI": "Rich AI"
   },
   "updateBanner": "code {{latest}} is available — this server runs {{installed}}.",
   "updateBannerDismiss": "Dismiss update notification",

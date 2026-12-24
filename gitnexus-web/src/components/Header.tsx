@@ -77,6 +77,7 @@ export const Header = ({
   const [isRepoDropdownOpen, setIsRepoDropdownOpen] = useState(false);
   const [showAnalyzer, setShowAnalyzer] = useState(false);
   const [reanalyzing, setReanalyzing] = useState<string | null>(null); // repo identity being re-analyzed
+  const [confirmingDeleteRepo, setConfirmingDeleteRepo] = useState<string | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null); // surfaced when a delete is rejected (e.g. origin-blocked 403)
   const [reanalyzeProgress, setReanalyzeProgress] = useState<JobProgress | null>(null);
   const reanalyzeSseRef = useRef<AbortController | null>(null);
@@ -118,6 +119,7 @@ export const Header = ({
         setIsRepoDropdownOpen(false);
         setShowAnalyzer(false);
         setRepoSearchQuery('');
+        setConfirmingDeleteRepo(null);
       }
     };
     document.addEventListener('mousedown', handleClickOutside);
@@ -131,7 +133,7 @@ export const Header = ({
     };
   }, []);
 
-  // Keyboard shortcut (Cmd+K / Ctrl+K)
+  // Keyboard shortcuts (Cmd+K / Ctrl+K for search, ? for help, Esc to close)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key === 'k') {
@@ -139,14 +141,28 @@ export const Header = ({
         inputRef.current?.focus();
         setIsSearchOpen(true);
       }
+      if (e.key === '?' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        const target = e.target as HTMLElement | null;
+        const isTyping =
+          target &&
+          (target.tagName === 'INPUT' ||
+            target.tagName === 'TEXTAREA' ||
+            target.tagName === 'SELECT' ||
+            target.isContentEditable);
+        if (!isTyping) {
+          e.preventDefault();
+          setHelpDialogBoxOpen(true);
+        }
+      }
       if (e.key === 'Escape') {
         setIsSearchOpen(false);
+        setConfirmingDeleteRepo(null);
         inputRef.current?.blur();
       }
     };
     document.addEventListener('keydown', handleKeyDown);
     return () => document.removeEventListener('keydown', handleKeyDown);
-  }, []);
+  }, [setHelpDialogBoxOpen]);
 
   // Handle keyboard navigation in results
   const handleKeyDown = (e: React.KeyboardEvent) => {
@@ -342,58 +358,96 @@ export const Header = ({
                                     />
                                   </button>
                                   {/* Delete */}
-                                  <button
-                                    data-testid="repo-switcher-delete"
-                                    onClick={async (e) => {
-                                      e.stopPropagation();
-                                      // Abort any running re-analysis for this repo
-                                      if (reanalyzing === identity) {
-                                        reanalyzeSseRef.current?.abort();
-                                        setReanalyzing(null);
-                                        setReanalyzeProgress(null);
-                                        reanalyzeSseRef.current = null;
-                                      }
-                                      setDeleteError(null);
-                                      try {
-                                        await deleteRepo(identity);
-                                        const updated = await fetchRepos();
-                                        onReposChanged?.(updated);
-                                        // If we deleted the active repo, switch to first available
-                                        if (isActive && updated.length > 0) {
-                                          // Strip the deleted repo's identity from the URL before
-                                          // the fallback switch: the switch success path rewrites
-                                          // them, and if it fails nothing stale must remain that
-                                          // would restore the deleted repo on refresh (#2419).
-                                          const urlObj = new URL(window.location.href);
-                                          urlObj.searchParams.delete('repo');
-                                          urlObj.searchParams.delete('project');
-                                          window.history.replaceState(null, '', urlObj.toString());
-                                          onSwitchRepo?.(repoIdentity(updated[0]));
-                                        } else if (updated.length === 0) {
-                                          // No repos left — go back to onboarding. Strip the
-                                          // restore params first so the reload lands on
-                                          // onboarding instead of deterministically 404-flashing
-                                          // on the just-deleted repo (#2419).
-                                          const urlObj = new URL(window.location.href);
-                                          urlObj.searchParams.delete('repo');
-                                          urlObj.searchParams.delete('project');
-                                          urlObj.searchParams.delete('skipGraph');
-                                          window.history.replaceState(null, '', urlObj.toString());
-                                          window.location.reload();
-                                        }
-                                      } catch (err) {
-                                        // Surface the failure instead of silently no-opping —
-                                        // e.g. an origin-blocked 403 when driving a local
-                                        // backend from the hosted UI.
-                                        console.error('Failed to delete repo:', err);
-                                        setDeleteError(formatBackendError(err, t));
-                                      }
-                                    }}
-                                    className="cursor-pointer rounded p-1 text-text-muted/0 transition-all group-hover:text-text-muted hover:!text-red-400"
-                                    title={t('header:deleteRepo', { repoName: repo.name })}
-                                  >
-                                    <Trash2 className="h-3.5 w-3.5" />
-                                  </button>
+                                  {confirmingDeleteRepo === identity ? (
+                                    <div
+                                      className="flex items-center gap-1"
+                                      onClick={(e) => e.stopPropagation()}
+                                    >
+                                      <button
+                                        data-testid="repo-switcher-delete-confirm"
+                                        onClick={async (e) => {
+                                          e.stopPropagation();
+                                          setConfirmingDeleteRepo(null);
+                                          // Abort any running re-analysis for this repo
+                                          if (reanalyzing === identity) {
+                                            reanalyzeSseRef.current?.abort();
+                                            setReanalyzing(null);
+                                            setReanalyzeProgress(null);
+                                            reanalyzeSseRef.current = null;
+                                          }
+                                          setDeleteError(null);
+                                          try {
+                                            await deleteRepo(identity);
+                                            const updated = await fetchRepos();
+                                            onReposChanged?.(updated);
+                                            // If we deleted the active repo, switch to first available
+                                            if (isActive && updated.length > 0) {
+                                              // Strip the deleted repo's identity from the URL before
+                                              // the fallback switch: the switch success path rewrites
+                                              // them, and if it fails nothing stale must remain that
+                                              // would restore the deleted repo on refresh (#2419).
+                                              const urlObj = new URL(window.location.href);
+                                              urlObj.searchParams.delete('repo');
+                                              urlObj.searchParams.delete('project');
+                                              window.history.replaceState(
+                                                null,
+                                                '',
+                                                urlObj.toString(),
+                                              );
+                                              onSwitchRepo?.(repoIdentity(updated[0]));
+                                            } else if (updated.length === 0) {
+                                              // No repos left — go back to onboarding. Strip the
+                                              // restore params first so the reload lands on
+                                              // onboarding instead of deterministically 404-flashing
+                                              // on the just-deleted repo (#2419).
+                                              const urlObj = new URL(window.location.href);
+                                              urlObj.searchParams.delete('repo');
+                                              urlObj.searchParams.delete('project');
+                                              urlObj.searchParams.delete('skipGraph');
+                                              window.history.replaceState(
+                                                null,
+                                                '',
+                                                urlObj.toString(),
+                                              );
+                                              window.location.reload();
+                                            }
+                                          } catch (err) {
+                                            // Surface the failure instead of silently no-opping —
+                                            // e.g. an origin-blocked 403 when driving a local
+                                            // backend from the hosted UI.
+                                            console.error('Failed to delete repo:', err);
+                                            setDeleteError(formatBackendError(err, t));
+                                          }
+                                        }}
+                                        className="cursor-pointer rounded bg-red-500/80 px-1.5 py-0.5 text-[11px] font-medium text-white hover:bg-red-500"
+                                      >
+                                        {t('onboarding:landing.confirmDeleteAction')}
+                                      </button>
+                                      <button
+                                        data-testid="repo-switcher-delete-cancel"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          setConfirmingDeleteRepo(null);
+                                        }}
+                                        className="cursor-pointer rounded px-1.5 py-0.5 text-[11px] text-text-muted hover:bg-hover hover:text-text-primary"
+                                      >
+                                        {t('common:actions.cancel')}
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    <button
+                                      data-testid="repo-switcher-delete"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setDeleteError(null);
+                                        setConfirmingDeleteRepo(identity);
+                                      }}
+                                      className="cursor-pointer rounded p-1 text-text-muted/0 transition-all group-hover:text-text-muted hover:!text-red-400"
+                                      title={t('header:deleteRepo', { repoName: repo.name })}
+                                    >
+                                      <Trash2 className="h-3.5 w-3.5" />
+                                    </button>
+                                  )}
                                 </div>
                               );
                             })
